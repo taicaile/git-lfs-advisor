@@ -1,0 +1,305 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from git_lfs_advisor_cli.cli import main
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", *args], cwd=root).strip()
+
+
+@pytest.fixture(autouse=True)
+def isolate_git(monkeypatch, tmp_path):
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent.resolve()))
+
+
+@pytest.fixture
+def repo(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "feature/demo")
+    git(tmp_path, "config", "user.name", "Test")
+    git(tmp_path, "config", "user.email", "test@example.org")
+    return tmp_path
+
+
+def run(root, *args, status=0):
+    proc = subprocess.run(
+        [sys.executable, "-m", "git_lfs_advisor_cli", *args],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        timeout=20,
+    )
+    assert proc.returncode == status, (proc.stdout, proc.stderr)
+    assert b"Traceback" not in proc.stderr
+    return proc
+
+
+def report(root, *args, status=0):
+    return json.loads(run(root, "--json", *args, status=status).stdout)
+
+
+def test_entry_point(repo):
+    assert run(repo, "--version").stdout.strip() == b"git-lfs-advisor 0.2.0"
+    assert b"--history" in run(repo, "--help").stdout
+    output = run(repo, "--check").stdout
+    assert b"New recommendations: 0" in output
+    assert b"Already tracked by LFS: 0" in output
+
+
+def test_git_ignore_check_and_json(repo):
+    (repo / "staged.bin").write_bytes(b"x")
+    git(repo, "add", "staged.bin")
+    (repo / ".gitignore").write_text("*.bin\nignored/\n")
+    (repo / ".git/info/exclude").write_text("*.jpg\n")
+    for name in (
+        "local.bin",
+        "local.jpg",
+        "ignored/a.png",
+        "assets/图 片.png",
+        "build/b.png",
+    ):
+        path = repo / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"xx")
+    result = report(repo, "--check", status=1)
+    assert set(result) == {
+        "summary",
+        "new_patterns",
+        "already_tracked",
+        "files",
+        "history_blobs",
+        "commands",
+    }
+    assert result["summary"]["mode"] == "git"
+    assert result["summary"]["new_files"] == 2
+    assert result["new_patterns"] == ["*.bin", "*.png"]
+    assert [file["path"] for file in result["files"]] == [
+        "assets/图 片.png",
+        "staged.bin",
+    ]
+    assert result["commands"] == [
+        "git lfs track -- '*.bin'",
+        "git lfs track -- '*.png'",
+    ]
+    assert report(repo, "--no-git")["summary"]["new_files"] == 5
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-git"]])
+def test_submodules_and_noise(repo, flags):
+    (repo / ".gitmodules").write_text('[submodule "lib"]\n path = "deps/my lib"\n')
+    for folder in (
+        "deps/my lib",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        ".tox",
+        ".pytest_cache",
+    ):
+        path = repo / folder
+        path.mkdir(parents=True)
+        (path / "local.bin").write_bytes(b"x")
+    git(repo, "commit", "-qm", "empty", "--allow-empty")
+    oid = git(repo, "rev-parse", "HEAD").decode()
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{oid},linked")
+    (repo / "linked").mkdir()
+    (repo / "linked" / ".git").write_text("gitdir: ../.git/modules/linked\n")
+    (repo / "linked" / "data.bin").write_bytes(b"x")
+    assert report(repo, *flags)["files"] == []
+
+
+def test_gitlink_replaced_by_regular_file(repo):
+    git(repo, "commit", "-qm", "empty", "--allow-empty")
+    oid = git(repo, "rev-parse", "HEAD").decode()
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{oid},linked.bin")
+    (repo / "linked.bin").write_bytes(b"x")
+    assert report(repo)["files"] == []
+
+
+def test_git_attributes_including_nested_overrides_and_subdir(repo):
+    (repo / ".gitattributes").write_text(
+        "*.png filter=lfs\nassets/**/*.bin filter=lfs\n"
+    )
+    assets = repo / "assets"
+    assets.mkdir()
+    (assets / ".gitattributes").write_text("raw.png -filter\n")
+    for name in ("logo.png", "raw.png", "ok.bin"):
+        (assets / name).write_bytes(b"x")
+    (repo / "other.zip").write_bytes(b"x")
+    result = report(repo, "assets", "--check", status=1)
+    assert result["already_tracked"] == ["logo.png", "ok.bin"]
+    assert result["new_patterns"] == ["*.png"]
+    report(repo, "assets", "--apply", "--check")
+    assert report(repo, "assets", "--check")["new_patterns"] == []
+    assert report(repo)["new_patterns"] == ["*.zip"]
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-git"]])
+def test_apply_preserves_existing_rules_and_is_idempotent(repo, flags):
+    initial = b"# existing\r\n*.jpg filter=lfs"
+    attrs = repo / ".gitattributes"
+    attrs.write_bytes(initial)
+    for name in ("a.jpg", "b.PNG", "c.PNG", "a file [1]", "#foo"):
+        (repo / name).write_bytes(b"\0")
+    result = report(repo, "--apply", *flags)
+    assert result["already_tracked"] == ["a.jpg"]
+    assert result["summary"]["applied"] == 3
+    first = attrs.read_bytes()
+    assert first.startswith(initial + b"\r\n")
+    assert first.count(b"*.PNG filter=lfs") == 1
+    assert report(repo, "--apply", "--check", *flags)["summary"]["applied"] == 0
+    assert attrs.read_bytes() == first
+    assert report(repo, "--check")["summary"]["already_tracked"] == 5
+    assert git(repo, "diff", "--cached", "--name-only") == b""
+
+
+def test_filesystem_types_and_threshold(tmp_path):
+    for name, data in {
+        "empty.png": b"",
+        "small.svg": b"<svg/>",
+        "large.svg": b"x" * 524289,
+        "exact.txt": b"x" * 524288,
+        "text.py": b"\0",
+        "early": b"a" * 8191 + b"\0",
+        "late": b"x" * 8192 + b"\0",
+    }.items():
+        (tmp_path / name).write_bytes(data)
+    result = report(tmp_path, "-t", "0.5")
+    assert result["summary"]["mode"] == "filesystem"
+    assert [(f["path"], f["reason"]) for f in result["files"]] == [
+        ("early", "binary"),
+        ("large.svg", "large"),
+    ]
+    assert result["new_patterns"] == ["/early", "/large.svg"]
+
+
+def test_include_exclude(repo):
+    for name in ("a.png", "a.asset", "a.txt", "a.svg", "a.jpg"):
+        (repo / name).write_bytes(b"x")
+    result = report(
+        repo,
+        "--include-ext",
+        ".asset,.txt",
+        "--include-ext",
+        "SVG",
+        "--exclude-ext",
+        "png,.JPG",
+        "--exclude-ext",
+        "txt",
+    )
+    assert result["new_patterns"] == ["*.asset", "*.svg"]
+    assert (
+        "*.png" not in report(repo, "-t", "0", "--exclude-ext", ".png")["new_patterns"]
+    )
+
+
+def test_history_all_refs_and_detached_head(repo):
+    git(repo, "commit", "-qm", "base", "--allow-empty")
+    base = git(repo, "rev-parse", "HEAD").decode()
+    name = "old 图.bin"
+    (repo / name).write_bytes(b"x" * 2048)
+    git(repo, "add", "--", name)
+    git(repo, "commit", "-qm", "old")
+    oid = git(repo, "rev-parse", f"HEAD:{name}").decode()
+    git(repo, "rm", "-q", "--", name)
+    git(repo, "commit", "-qm", "delete")
+    result = report(repo, "--history", "--check", "--threshold", "0.001")
+    assert result["files"] == []
+    assert result["history_blobs"] == [{"path": name, "oid": oid, "size": 2048}]
+    assert result["commands"] == [
+        "git lfs migrate import --above=1048 --include-ref=refs/heads/feature/demo"
+    ]
+    git(repo, "checkout", "-q", "--detach", base)
+    result = report(repo, "--history", "-t", "0.001")
+    assert result["history_blobs"] and not result["commands"]
+
+
+def test_missing_git_requires_explicit_fallback_in_repo(repo, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    assert b"--no-git" in run(repo, "--check", status=2).stderr
+    assert report(repo, "--no-git")["summary"]["mode"] == "filesystem"
+
+
+def test_no_git_path_globs_and_overrides(tmp_path):
+    (tmp_path / ".gitattributes").write_text(
+        "assets/**/*.bin filter=lfs\nassets/raw.bin -filter\n"
+    )
+    for name in ("assets/ok.bin", "assets/raw.bin", "assets/icons/ok.bin", "other.bin"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    result = report(tmp_path, "--no-git")
+    assert result["already_tracked"] == ["assets/icons/ok.bin", "assets/ok.bin"]
+    assert result["summary"]["new_files"] == 2
+
+
+def test_apply_detects_higher_priority_override(repo):
+    (repo / ".git/info/attributes").write_text("*.bin -filter\n")
+    (repo / "data.bin").write_bytes(b"x")
+    for _ in range(2):
+        assert b"overridden" in run(repo, "--apply", status=2).stderr
+    assert (repo / ".gitattributes").read_bytes().count(b"*.bin") == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX FIFO")
+@pytest.mark.parametrize("name", [".gitattributes", ".gitignore"])
+def test_control_fifo_is_rejected_before_git_can_block(repo, name):
+    os.mkfifo(repo / name)
+    (repo / "data.bin").write_bytes(b"x")
+    assert b"non-regular" in run(repo, "--apply", status=2).stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks and FIFO")
+def test_special_files_and_linked_attributes(repo):
+    (repo / "missing.png").symlink_to("missing")
+    os.mkfifo(repo / "pipe.bin")
+    (repo / "data.bin").write_bytes(b"x")
+    (repo / "alias.png").symlink_to("data.bin")
+    proc = run(repo, "--json")
+    assert b"missing.png" in proc.stderr
+    assert json.loads(proc.stdout)["new_patterns"] == ["*.bin"]
+    (repo / ".gitattributes").symlink_to("data.bin")
+    assert b"Refusing" in run(repo, "--apply", status=2).stderr
+    assert (repo / "data.bin").read_bytes() == b"x"
+
+
+def test_read_failure_warns_and_continues(tmp_path, monkeypatch, capsys):
+    (tmp_path / "secret").write_bytes(b"x")
+    (tmp_path / "ok.png").write_bytes(b"x")
+    original = Path.open
+
+    def denied(path, *args, **kwargs):
+        if path.name == "secret":
+            raise PermissionError("secret denied")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied)
+    assert main([str(tmp_path), "--no-git", "--json"]) == 0
+    output = capsys.readouterr()
+    assert "warning: secret denied" in output.err
+    assert json.loads(output.out)["new_patterns"] == ["*.png"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--threshold", "-1"],
+        ["-t", "nan"],
+        ["-t", "inf"],
+        ["--include-ext", ".png,"],
+        ["missing"],
+        ["--history"],
+        ["--history", "--no-git"],
+    ],
+)
+def test_errors_are_not_check_failures(tmp_path, args):
+    assert b"error:" in run(tmp_path, *args, status=2).stderr
