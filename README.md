@@ -1,65 +1,56 @@
 # Git LFS Advisor
 
-A simple command-line tool to scan a Git repository, find files suitable for Git LFS, and generate the necessary configuration commands.
+A lightweight, zero-dependency Python CLI tool that scans a Git repository for large or binary files and generates ready-to-run `git lfs track` and `git lfs migrate` commands.
 
-This tool helps you quickly set up Git LFS for a new or existing project without manually checking every file.
+## Features
 
-## ✨ Features
+- **Large & Binary File Detection**: Flags files exceeding the size threshold (default: `25 MB`), matching common binary extensions, or containing null bytes.
+- **Text File Safeguard**: Explicitly skips common source code and text extensions (`.c`, `.cpp`, `.py`, `.ts`, `.md`, `.json`, etc.).
+- **Submodule-Aware**: Automatically parses `.gitmodules` and excludes Git submodule paths from scanning.
+- **Actionable Output**: Prints copy-pasteable `git lfs track` rules for `.gitattributes` and `git lfs migrate import` options for history migration.
+- **Zero External Dependencies**: Uses only the Python standard library across Linux, macOS, and Windows.
 
-- **Repository Scan**: Scans the entire Git repository to find large or binary files.
-- **Custom Rules**: Define scanning rules based on file size or file extension.
-- **Command Generation**: Automatically generates `git lfs track` and `git lfs migrate` commands for you to copy and execute.
-- **Cross-Platform**: Built with Python, it runs on Windows, macOS, and Linux.
-
-## 📋 What It Does
-
-1. **Scans** your repository for large files and binary assets
-2. **Analyzes** file patterns, sizes, and repository structure
-3. **Recommends** which files should be tracked by Git LFS
-4. **Generates** `.gitattributes` configuration automatically
-5. **Provides** migration commands and best practices
-
-## 🎯 Use Cases
-
-- Setting up LFS for new repositories
-- Optimizing existing repositories with large files
-- Migrating from regular Git to Git LFS
-- Repository cleanup and size optimization
-- CI/CD pipeline integration
-
-## 📊 Example Output
-
-```txt
-🔍 Scanning repository...
-📁 Found 1,247 files (Total: 2.3 GB)
-
-💡 LFS Recommendations:
-  • *.psd files (127 files, 890 MB) → Track with LFS
-  • *.mp4 files (23 files, 1.2 GB) → Track with LFS
-  • *.zip files (8 files, 156 MB) → Track with LFS
-
-📝 Generated .gitattributes:
-  *.psd filter=lfs diff=lfs merge=lfs -text
-  *.mp4 filter=lfs diff=lfs merge=lfs -text
-  *.zip filter=lfs diff=lfs merge=lfs -text
-
-💾 Potential space savings: ~2.1 GB in Git history
-```
-
-## 🛠️ Installation
+## Installation
 
 ```bash
 pip install git-lfs-advisor-cli
 ```
 
-## 🤝 Contributing
+Or install directly from source:
 
-Contributions are welcome!
+```bash
+git clone https://github.com/taicaile/git-lfs-advisor.git
+cd git-lfs-advisor
+pip install .
+```
 
-## ⭐ Show Your Support
+## Usage
 
-If this tool helps you manage your Git LFS setup, please give it a star! ⭐
+Run the CLI from the root of any Git repository:
 
----
+```bash
+git-lfs-advisor
+```
 
-**Made with ❤️ for better Git workflows**
+### Example Output
+
+```text
+Scanning for files larger than 25MB or binary files...
+----------------------------------------
+Found binary file: 'assets/logo.png' (Reason: Binary content)
+Found large file: 'data/sample.bin' (Size: 42.10MB)
+----------------------------------------
+Scan complete.
+
+--- Suggested git lfs track commands (for .gitattributes) ---
+# Run these commands to update your .gitattributes file.
+git lfs track "*.bin"
+git lfs track "*.png"
+
+--- Suggested git lfs migrate command (for rewriting history) ---
+git lfs migrate import --include="*.bin,*.png"
+```
+
+## License
+
+Released under the [MIT License](LICENSE).
