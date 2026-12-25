@@ -94,6 +94,7 @@ def append_rules(root: Path, patterns: list[str]) -> int:
         lines.insert(0, b"")
     payload = newline.join(lines) + newline
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, 0o666), "ab") as stream:
         info = os.fstat(stream.fileno())
         if (

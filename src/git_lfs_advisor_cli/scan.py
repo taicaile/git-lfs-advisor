@@ -93,15 +93,18 @@ def warn(error):
 
 
 def submodules(top: Path) -> set[Path]:
-    config = configparser.ConfigParser(interpolation=None, strict=False)
+    config = configparser.ConfigParser(
+        interpolation=None, strict=False, allow_no_value=True
+    )
     try:
         config.read_string(os.fsdecode(read_regular(top / ".gitmodules")))
     except (OSError, configparser.Error) as error:
         warn(error)
     return {
-        top / config.get(section, "path").strip('"')
+        top / path.strip('"')
         for section in config.sections()
-        if section.startswith("submodule ") and config.has_option(section, "path")
+        if section.startswith("submodule ")
+        and (path := config.get(section, "path", fallback=None))
     }
 
 

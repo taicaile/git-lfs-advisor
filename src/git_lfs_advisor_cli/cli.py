@@ -6,7 +6,7 @@ import math
 import shlex
 import subprocess
 import sys
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from . import repository
@@ -14,6 +14,10 @@ from .attributes import append_rules, local_lfs_paths
 from .scan import scan
 
 MIB = 1024 * 1024
+try:
+    VERSION = version("git-lfs-advisor-cli")
+except PackageNotFoundError:
+    VERSION = "0.2.0"  # Running directly from an uninstalled source checkout.
 
 
 def extensions(value: str) -> list[str]:
@@ -34,7 +38,7 @@ def arguments(argv):
     parser.add_argument(
         "--version",
         action="version",
-        version=f"%(prog)s {version('git-lfs-advisor-cli')}",
+        version=f"%(prog)s {VERSION}",
     )
     parser.add_argument(
         "path",

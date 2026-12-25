@@ -93,7 +93,9 @@ def test_git_ignore_check_and_json(repo):
 
 @pytest.mark.parametrize("flags", [[], ["--no-git"]])
 def test_submodules_and_noise(repo, flags):
-    (repo / ".gitmodules").write_text('[submodule "lib"]\n path = "deps/my lib"\n')
+    (repo / ".gitmodules").write_text(
+        '[submodule "lib"]\n active\n path = "deps/my lib"\n[submodule "empty"]\n path\n'
+    )
     for folder in (
         "deps/my lib",
         "node_modules",
@@ -155,6 +157,7 @@ def test_apply_preserves_existing_rules_and_is_idempotent(repo, flags):
     assert result["summary"]["applied"] == 3
     first = attrs.read_bytes()
     assert first.startswith(initial + b"\r\n")
+    assert b"\r\r\n" not in first
     assert first.count(b"*.PNG filter=lfs") == 1
     assert report(repo, "--apply", "--check", *flags)["summary"]["applied"] == 0
     assert attrs.read_bytes() == first

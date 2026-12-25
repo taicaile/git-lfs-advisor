@@ -32,7 +32,7 @@ def worktree(root: Path) -> Path | None:
         if b"not a git repository" in error.stderr:
             return None
         raise OSError(os.fsdecode(error.stderr).strip()) from error
-    return Path(os.fsdecode(top.removesuffix(b"\n")))
+    return Path(os.fsdecode(top.rstrip(b"\r\n"))).resolve()
 
 
 def git_paths(root: Path):
