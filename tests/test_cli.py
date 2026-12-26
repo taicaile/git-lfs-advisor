@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -47,10 +48,32 @@ def report(root, *args, status=0):
 
 def test_entry_point(repo):
     assert run(repo, "--version").stdout.strip() == b"git-lfs-advisor 0.2.0"
-    assert b"--history" in run(repo, "--help").stdout
     output = run(repo, "--check").stdout
     assert b"New recommendations: 0" in output
     assert b"Already tracked by LFS: 0" in output
+
+
+def test_help(repo):
+    help_text = " ".join(run(repo, "--help").stdout.decode().split())
+    assert "--threshold MIB" in help_text
+    assert "report files larger than this many MiB (default: 25)" in help_text
+    assert (
+        "also report large blobs across all Git refs (informational; does not fail --check)"
+        in help_text
+    )
+    assert "Examples: git-lfs-advisor " in help_text
+    for flags in ("--apply", "--check --json", "--history"):
+        assert f"git-lfs-advisor {flags}" in help_text
+
+
+@pytest.mark.parametrize("flags", [("--apply", "--check"), ("--check", "--apply")])
+def test_apply_and_check_are_mutually_exclusive(repo, flags):
+    (repo / "data.bin").write_bytes(b"x")
+    proc = run(repo, *flags, "--json", status=2)
+    assert b"--apply" in proc.stderr and b"--check" in proc.stderr
+    assert b"not allowed" in proc.stderr
+    assert not proc.stdout
+    assert not (repo / ".gitattributes").exists()
 
 
 def test_git_ignore_check_and_json(repo):
@@ -70,13 +93,20 @@ def test_git_ignore_check_and_json(repo):
         path.write_bytes(b"xx")
     result = report(repo, "--check", status=1)
     assert set(result) == {
+        "schema_version",
+        "root",
         "summary",
         "new_patterns",
         "already_tracked",
         "files",
         "history_blobs",
-        "commands",
+        "track_commands",
+        "migrate_command",
     }
+    assert result["schema_version"] == 1
+    assert result["root"] == str(repo.resolve())
+    assert result["summary"]["threshold_mib"] == 25
+    assert "threshold_mb" not in result["summary"]
     assert result["summary"]["mode"] == "git"
     assert result["summary"]["new_files"] == 2
     assert result["new_patterns"] == ["*.bin", "*.png"]
@@ -84,10 +114,15 @@ def test_git_ignore_check_and_json(repo):
         "assets/图 片.png",
         "staged.bin",
     ]
-    assert result["commands"] == [
-        "git lfs track -- '*.bin'",
-        "git lfs track -- '*.png'",
+    assert result["track_commands"] == [
+        {
+            "pattern": pattern,
+            "argv": ["git", "lfs", "track", "--", pattern],
+            "shell": f"git lfs track -- '{pattern}'",
+        }
+        for pattern in ("*.bin", "*.png")
     ]
+    assert result["migrate_command"] is None
     assert report(repo, "--no-git")["summary"]["new_files"] == 5
 
 
@@ -138,9 +173,10 @@ def test_git_attributes_including_nested_overrides_and_subdir(repo):
         (assets / name).write_bytes(b"x")
     (repo / "other.zip").write_bytes(b"x")
     result = report(repo, "assets", "--check", status=1)
+    assert result["root"] == str(assets.resolve())
     assert result["already_tracked"] == ["logo.png", "ok.bin"]
     assert result["new_patterns"] == ["*.png"]
-    report(repo, "assets", "--apply", "--check")
+    report(repo, "assets", "--apply")
     assert report(repo, "assets", "--check")["new_patterns"] == []
     assert report(repo)["new_patterns"] == ["*.zip"]
 
@@ -159,7 +195,7 @@ def test_apply_preserves_existing_rules_and_is_idempotent(repo, flags):
     assert first.startswith(initial + b"\r\n")
     assert b"\r\r\n" not in first
     assert first.count(b"*.PNG filter=lfs") == 1
-    assert report(repo, "--apply", "--check", *flags)["summary"]["applied"] == 0
+    assert report(repo, "--apply", *flags)["summary"]["applied"] == 0
     assert attrs.read_bytes() == first
     assert report(repo, "--check")["summary"]["already_tracked"] == 5
     assert git(repo, "diff", "--cached", "--name-only") == b""
@@ -177,6 +213,7 @@ def test_filesystem_types_and_threshold(tmp_path):
     }.items():
         (tmp_path / name).write_bytes(data)
     result = report(tmp_path, "-t", "0.5")
+    assert result["summary"]["threshold_mib"] == 0.5
     assert result["summary"]["mode"] == "filesystem"
     assert [(f["path"], f["reason"]) for f in result["files"]] == [
         ("early", "binary"),
@@ -215,15 +252,42 @@ def test_history_all_refs_and_detached_head(repo):
     oid = git(repo, "rev-parse", f"HEAD:{name}").decode()
     git(repo, "rm", "-q", "--", name)
     git(repo, "commit", "-qm", "delete")
+    assert report(repo, "--history")["migrate_command"] is None
     result = report(repo, "--history", "--check", "--threshold", "0.001")
     assert result["files"] == []
     assert result["history_blobs"] == [{"path": name, "oid": oid, "size": 2048}]
-    assert result["commands"] == [
-        "git lfs migrate import --above=1048 --include-ref=refs/heads/feature/demo"
+    assert not result["track_commands"]
+    migration = result["migrate_command"]
+    assert migration["rewrites_history"] is True
+    assert migration["branch"] == "feature/demo"
+    assert migration["argv"] == [
+        "git",
+        "lfs",
+        "migrate",
+        "import",
+        "--above=1048",
+        "--include-ref=refs/heads/feature/demo",
     ]
+    assert migration["shell"] == shlex.join(migration["argv"])
+
+    (repo / "it's new").write_bytes(b"\0")
+    result = report(repo, "--history", "-t", "0.001", "--check", status=1)
+    assert "commands" not in result
+    assert result["migrate_command"] == migration
+    (track,) = result["track_commands"]
+    assert track["argv"] == ["git", "lfs", "track", "--", "/it's new"]
+    assert shlex.split(track["shell"]) == track["argv"]
+    output = run(repo, "--history", "-t", "0.001").stdout.decode()
+    assert (
+        output.index(track["shell"])
+        < output.index("Warning:")
+        < output.index(migration["shell"])
+    )
+
     git(repo, "checkout", "-q", "--detach", base)
     result = report(repo, "--history", "-t", "0.001")
-    assert result["history_blobs"] and not result["commands"]
+    assert result["history_blobs"] and result["migrate_command"] is None
+    assert result["track_commands"] == [track]
 
 
 def test_missing_git_requires_explicit_fallback_in_repo(repo, monkeypatch):

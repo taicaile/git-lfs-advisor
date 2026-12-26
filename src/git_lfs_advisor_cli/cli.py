@@ -34,6 +34,12 @@ def arguments(argv):
     parser = argparse.ArgumentParser(
         prog="git-lfs-advisor",
         description="Recommend Git LFS rules for large or binary files.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  git-lfs-advisor                 Scan the current directory (read-only)
+  git-lfs-advisor --apply         Append rules to .gitattributes
+  git-lfs-advisor --check --json  Run a read-only gate for CI or AI agents
+  git-lfs-advisor --history       Inspect large blobs across all Git refs""",
     )
     parser.add_argument(
         "--version",
@@ -52,7 +58,7 @@ def arguments(argv):
         "--threshold",
         type=float,
         default=25.0,
-        metavar="MB",
+        metavar="MIB",
         help="report files larger than this many MiB (default: 25)",
     )
     for option, description in (
@@ -70,16 +76,17 @@ def arguments(argv):
     parser.add_argument(
         "--history",
         action="store_true",
-        help="also inspect large blobs across all Git refs",
+        help="also report large blobs across all Git refs (informational; does not fail --check)",
     )
     parser.add_argument("--json", action="store_true", help="emit a JSON report")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--apply", action="store_true", help="append new rules to path/.gitattributes"
     )
-    parser.add_argument(
+    mode.add_argument(
         "--check",
         action="store_true",
-        help="exit 1 for uncovered working-tree candidates",
+        help="read-only: exit 1 for uncovered working-tree candidates",
     )
     parser.add_argument(
         "--no-git", action="store_true", help="walk the filesystem without invoking Git"
@@ -114,23 +121,29 @@ def report(args):
         if not item["tracked"]:
             new.append(item["pattern"])
     patterns = sorted(set(new))
-    commands = [
-        shlex.join(["git", "lfs", "track", "--", pattern]) for pattern in patterns
-    ]
-    blobs, branch = repository.history(top, limit) if args.history else ([], None)
-    if blobs and branch:
-        commands.append(
-            shlex.join(
-                [
-                    "git",
-                    "lfs",
-                    "migrate",
-                    "import",
-                    f"--above={limit}",
-                    f"--include-ref=refs/heads/{branch}",
-                ]
-            )
+    track_commands = []
+    for pattern in patterns:
+        argv = ["git", "lfs", "track", "--", pattern]
+        track_commands.append(
+            {"pattern": pattern, "argv": argv, "shell": shlex.join(argv)}
         )
+    blobs, branch = repository.history(top, limit) if args.history else ([], None)
+    migrate_command = None
+    if blobs and branch:
+        argv = [
+            "git",
+            "lfs",
+            "migrate",
+            "import",
+            f"--above={limit}",
+            f"--include-ref=refs/heads/{branch}",
+        ]
+        migrate_command = {
+            "argv": argv,
+            "shell": shlex.join(argv),
+            "rewrites_history": True,
+            "branch": branch,
+        }
 
     applied = 0
     if args.apply and patterns:
@@ -141,9 +154,11 @@ def report(args):
                 f"Rules still overridden after --apply for {sorted(missing)!r}. Check nested attributes."
             )
     return {
+        "schema_version": 1,
+        "root": str(root),
         "summary": {
             "mode": "git" if top else "filesystem",
-            "threshold_mb": args.threshold,
+            "threshold_mib": args.threshold,
             "scanned": scanned,
             "new_files": len(new),
             "already_tracked": len(tracked),
@@ -155,7 +170,8 @@ def report(args):
         "already_tracked": sorted(tracked),
         "files": files,
         "history_blobs": blobs,
-        "commands": commands,
+        "track_commands": track_commands,
+        "migrate_command": migrate_command,
     }
 
 
@@ -170,15 +186,15 @@ def display(data, args):
     if args.apply:
         print(f"Rules added to .gitattributes: {summary['applied']}")
     else:
-        for command in data["commands"][: len(data["new_patterns"])]:
-            print(command)
+        for command in data["track_commands"]:
+            print(command["shell"])
     if args.history:
         print(f"Large history blobs (all refs): {len(data['history_blobs'])}")
         for blob in data["history_blobs"]:
             print(f"  {blob['oid']} {blob['size']} bytes {blob['path']!r}")
-        if data["history_blobs"] and summary["branch"]:
+        if data["migrate_command"]:
             print("Warning: this example rewrites the current branch. Back up first.")
-            print(data["commands"][-1])
+            print(data["migrate_command"]["shell"])
 
 
 def main(argv=None) -> int:
@@ -194,4 +210,4 @@ def main(argv=None) -> int:
         print(json.dumps(data, indent=2))
     else:
         display(data, args)
-    return int(args.check and not args.apply and bool(data["new_patterns"]))
+    return int(args.check and bool(data["new_patterns"]))
