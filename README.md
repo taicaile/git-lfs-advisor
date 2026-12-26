@@ -10,19 +10,21 @@ python -m pip install git-lfs-advisor-cli
 git-lfs-advisor --help
 ```
 
-To try 0.2.0 before publication, run `python -m pip install .` in this checkout.
-Both `git-lfs-advisor` and
-`python -m git_lfs_advisor_cli` run the same CLI. Git enables repository-aware
-scanning. Git LFS is only needed to use LFS filters or run the suggested commands.
+Both `git-lfs-advisor` and `python -m git_lfs_advisor_cli` run the same CLI.
+Git enables repository-aware scanning. Git LFS is only needed to use LFS
+filters or run the suggested commands.
 
-## Scan a working tree
+## Examples
 
 ```sh
-git-lfs-advisor
+git-lfs-advisor                 # Read-only scan
 git-lfs-advisor assets -t 12.5 --include-ext .psd,.blend --exclude-ext .jpg
+git-lfs-advisor --apply         # Append missing rules to .gitattributes
+git-lfs-advisor --check --json  # Verify coverage in a separate read-only scan
+git-lfs-advisor --history -t 50 # Also report historical blobs over 50 MiB
 ```
 
-Example with a three-byte PNG fixture and a JPEG already covered by an LFS rule:
+Here a three-byte PNG needs a rule and a JPEG already has one.
 
 ```text
 Scanned 2 files (git).
@@ -32,18 +34,22 @@ New recommendations: 1
 git lfs track -- '*.png'
 ```
 
+## Options
+
 | Argument | Behavior |
 | --- | --- |
 | `path` | Scan this directory and its descendants. Defaults to `.`. |
-| `-t MB`, `--threshold MB` | Flag files strictly larger than this size in MiB (default 25). Accepts non-negative decimals. |
+| `-t MIB`, `--threshold MIB` | Flag files strictly larger than this size in MiB (default 25). Accepts non-negative decimals. |
 | `--include-ext .ext` | Treat this extension as binary. Repeat or use commas. |
 | `--exclude-ext .ext` | Skip even large files of this type. Repeat or use commas. Exclusions win. |
 | `--no-git` | Walk the filesystem without invoking Git or reading ignore rules. |
-| `--apply` | Append new rules to `path/.gitattributes` and verify coverage. |
-| `--check` | Fail CI on uncovered working-tree candidates. |
+| `--apply` | Append new rules to `path/.gitattributes` and verify coverage. Mutually exclusive with `--check`. |
+| `--check` | Read-only. Exit 1 for uncovered working-tree candidates. |
 | `--json` | Write one JSON report to stdout. Diagnostics go to stderr. |
-| `--history` | Also inspect large blobs across all refs in the repository. Requires Git. |
+| `--history` | Also report large blobs across all Git refs. Requires a Git working tree. History findings never fail `--check`. |
 | `-h`, `--help`, `--version` | Show help or the installed version. |
+
+## What gets flagged
 
 Git mode uses `git ls-files --cached --others --exclude-standard -z`. Tracked
 files remain eligible even if an ignore rule now matches them. Submodules,
@@ -51,10 +57,24 @@ dependency and build directories such as `node_modules`, `.venv`, `build` and
 `dist`, Git control files, symlinks, special files and empty files are skipped.
 Outside a repository the CLI uses the same filesystem walk as `--no-git`.
 
-Known binary extensions and explicit inclusions produce case-preserving
-extension patterns. Other files get a path-specific rule if they exceed the
-threshold or contain a NUL in the first 8,192 bytes. Text formats including
-SVG skip the NUL test. Extension options are case-insensitive.
+The following extensions trigger a recommendation even below the size threshold.
+
+| Category | Default binary extensions |
+| --- | --- |
+| Images | `.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.ico`, `.webp` |
+| Documents | `.pdf`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx` |
+| Archives | `.zip`, `.rar`, `.7z`, `.gz`, `.tar`, `.jar` |
+| Programs and libraries | `.exe`, `.dll`, `.so`, `.a`, `.lib` |
+| Audio and video | `.mp3`, `.wav`, `.ogg`, `.mp4`, `.mov`, `.avi` |
+| Databases and data | `.db`, `.sqlite`, `.sqlite3`, `.bin`, `.dat` |
+
+These extensions and `--include-ext` produce case-preserving patterns such as
+`*.PNG`. Extension matching is case-insensitive. Other files get a path-specific
+rule if they exceed the threshold or contain a NUL in the first 8,192 bytes.
+
+Text formats such as `.svg`, `.txt`, `.md`, `.json`, `.xml`, `.csv`, `.yaml`,
+`.py` and `.js` skip the NUL test. They only qualify by size or explicit
+inclusion. Use `--exclude-ext .svg` to skip even large SVGs.
 
 ## Review and apply
 
@@ -75,22 +95,54 @@ Filesystem mode recognizes basic patterns in the scanned directory's
 `.gitattributes` only. If higher-priority rules override an appended rule,
 `--apply` reports an error and leaves the additions for review.
 
-## CI and history
+## For AI Agents & CI
 
 ```sh
 git-lfs-advisor --check --json
-git-lfs-advisor --history -t 50
 ```
 
-With `--check`, exit status 1 means uncovered candidates and 0 means none
-remain after any requested apply. Without `--check`, findings are informational.
-Invalid arguments and fatal errors exit 2. Unreadable individual files produce
-warnings and are skipped.
+| Exit code | Meaning |
+| --- | --- |
+| `0` | No uncovered working-tree candidates with `--check`. Without it, findings are informational. |
+| `1` | `--check` found uncovered working-tree candidates. Read the report on stdout. |
+| `2` | Invalid arguments (including `--apply --check`) or a fatal error. Read stderr. |
 
-JSON includes `summary`, `new_patterns`, `already_tracked` (paths), `files`
-(candidate paths, byte sizes, reasons, patterns and tracking status),
-`history_blobs` and `commands`. Findings reflect the scan before any writes.
-`summary.applied` counts added rules.
+Unreadable individual files produce warnings on stderr and are skipped.
+For a read-only GitHub Actions check, save this as `.github/workflows/lfs.yml`.
+
+```yaml
+on: [pull_request]
+permissions: {contents: read}
+jobs:
+  lfs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: python -m pip install git-lfs-advisor-cli==0.2.0 && git-lfs-advisor --check --json
+```
+
+For approved tracking changes in a trusted Git checkout, pass each reviewed
+`track_commands` item directly to Python on Windows or POSIX with
+`subprocess.run(item["argv"], cwd=report["root"], check=True)`. Keep the shell
+disabled. The `shell` string is for POSIX display only.
+**Never execute `migrate_command` automatically. It rewrites history.**
+
+### JSON report
+
+| Field | Contents |
+| --- | --- |
+| `schema_version`, `root` | Integer `1` and the absolute path of the scanned directory. |
+| `summary` | `mode` (`git` or `filesystem`), `threshold_mib`, counts for `scanned`, `new_files`, `already_tracked`, `applied` and `history_blobs`, and `branch` (null without history or on detached HEAD). |
+| `files` | Candidates with relative `path`, byte `size`, `reason`, `pattern` and boolean `tracked`. |
+| `new_patterns`, `already_tracked` | Unique recommended patterns and covered candidate paths, respectively. |
+| `track_commands` | One object per new pattern, e.g. `{"pattern":"*.png","argv":["git","lfs","track","--","*.png"],"shell":"git lfs track -- '*.png'"}`. |
+| `history_blobs` | Objects with `oid`, byte `size` and a `path` hint. Empty unless requested. |
+| `migrate_command` | `null` unless large history blobs and a current branch exist. Otherwise an object with `argv`, `shell`, `branch` and `rewrites_history: true`. |
+
+Findings reflect the scan before any writes. `summary.applied` counts added
+rules. Run `--check` separately after `--apply` for current tracking status.
+
+## History
 
 History uses `git rev-list --objects --all` and `git cat-file --batch-check`.
 It reports each large blob once with an object ID, byte size and a path hint.
@@ -113,4 +165,4 @@ python -m build
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/taicaile/git-lfs-advisor/blob/master/LICENSE)
