@@ -3,8 +3,8 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "git-lfs-advisor-cli"
-version = "0.2.0"
+name = "git-lfs-advisor"
+version = "0.2.1"
 description = "Find large and binary files that lack Git LFS tracking rules."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,7 +23,7 @@ Source = "https://github.com/taicaile/git-lfs-advisor"
 Issues = "https://github.com/taicaile/git-lfs-advisor/issues"
 
 [project.scripts]
-git-lfs-advisor = "git_lfs_advisor_cli.cli:main"
+git-lfs-advisor = "git_lfs_advisor.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

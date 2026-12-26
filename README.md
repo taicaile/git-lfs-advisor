@@ -5,12 +5,17 @@ is read-only. Requires Python 3.10+ and has no third-party Python dependencies.
 
 ## Install
 
+Choose one option. For pip, activate a virtual environment first.
+
 ```sh
-python -m pip install git-lfs-advisor-cli
-git-lfs-advisor --help
+uvx git-lfs-advisor                # Run without installing
+pipx install git-lfs-advisor       # Isolated global install
+python -m pip install git-lfs-advisor
 ```
 
-Both `git-lfs-advisor` and `python -m git_lfs_advisor_cli` run the same CLI.
+After installing with pipx or pip, run `git-lfs-advisor --help`.
+With pip, you can also run `python -m git_lfs_advisor` in the same environment.
+
 Git enables repository-aware scanning. Git LFS is only needed to use LFS
 filters or run the suggested commands.
 
@@ -118,7 +123,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - run: python -m pip install git-lfs-advisor-cli==0.2.0 && git-lfs-advisor --check --json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install git-lfs-advisor==0.2.1
+      - run: git-lfs-advisor --check --json
 ```
 
 For approved tracking changes in a trusted Git checkout, pass each reviewed
