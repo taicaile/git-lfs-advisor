@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from git_lfs_advisor_cli.cli import main
+from git_lfs_advisor.cli import main
 
 
 def git(root, *args):
@@ -32,7 +32,7 @@ def repo(tmp_path):
 
 def run(root, *args, status=0):
     proc = subprocess.run(
-        [sys.executable, "-m", "git_lfs_advisor_cli", *args],
+        [sys.executable, "-m", "git_lfs_advisor", *args],
         cwd=root,
         check=False,
         capture_output=True,
@@ -48,7 +48,7 @@ def report(root, *args, status=0):
 
 
 def test_entry_point(repo):
-    assert run(repo, "--version").stdout.strip() == b"git-lfs-advisor 0.2.0"
+    assert run(repo, "--version").stdout.strip() == b"git-lfs-advisor 0.2.1"
     output = run(repo, "--check").stdout
     assert b"New recommendations: 0" in output
     assert b"Already tracked by LFS: 0" in output
@@ -274,6 +274,39 @@ def test_include_exclude(repo):
     assert (
         "*.png" not in report(repo, "-t", "0", "--exclude-ext", ".png")["new_patterns"]
     )
+
+
+@pytest.mark.parametrize("flags", [[], ["--json"]])
+def test_apply_with_history_only_writes_attributes(repo, monkeypatch, flags):
+    data = repo / "data.bin"
+    data.write_bytes(b"x" * 2048)
+    git(repo, "add", "data.bin")
+    git(repo, "commit", "-qm", "binary")
+    head = git(repo, "rev-parse", "HEAD")
+    oid = git(repo, "rev-parse", "HEAD:data.bin").decode()
+
+    monkeypatch.setenv("GIT_TRACE", "1")
+    proc = run(repo, "--apply", "--history", "-t", "0.001", *flags)
+    assert b"rev-list" in proc.stderr
+    assert b"lfs migrate" not in proc.stderr
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert git(repo, "status", "--porcelain") == b"?? .gitattributes"
+    assert data.read_bytes() == b"x" * 2048
+    attrs = repo / ".gitattributes"
+    assert attrs.read_text() == "*.bin filter=lfs diff=lfs merge=lfs -text\n"
+
+    if "--json" in flags:
+        result = json.loads(proc.stdout)
+        assert result["summary"]["applied"] == 1
+        assert result["history_blobs"] == [
+            {"path": "data.bin", "oid": oid, "size": 2048}
+        ]
+        assert result["migrate_command"]["rewrites_history"] is True
+    else:
+        assert b"Rules added to .gitattributes: 1" in proc.stdout
+        assert f"{oid} 2048 bytes 'data.bin'" in proc.stdout.decode()
+        assert b"Warning:" in proc.stdout
+        assert b"git lfs migrate import" in proc.stdout
 
 
 def test_history_all_refs_and_detached_head(repo):

@@ -15,9 +15,9 @@ from .scan import scan
 
 MIB = 1024 * 1024
 try:
-    VERSION = version("git-lfs-advisor-cli")
+    VERSION = version("git-lfs-advisor")
 except PackageNotFoundError:
-    VERSION = "0.2.0"  # Running directly from an uninstalled source checkout.
+    VERSION = "0.2.1"  # Running directly from an uninstalled source checkout.
 
 
 def extensions(value: str) -> list[str]:
