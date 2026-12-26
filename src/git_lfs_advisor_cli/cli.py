@@ -1,172 +1,197 @@
-import os
+"""Command-line interface for Git LFS Advisor."""
+
+import argparse
+import json
+import math
+import shlex
+import subprocess
 import sys
-import configparser
-import pathlib
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
-# --- Configuration ---
-SIZE_LIMIT_MB = 25
-# A set of common binary file extensions. Add more as needed for your project.
-BINARY_EXTENSIONS = {
-    # Images
-    '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.svg',
-    # Documents
-    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
-    # Archives
-    '.zip', '.rar', '.7z', '.gz', '.tar',
-    # Compiled code and libraries
-    '.exe', '.dll', '.so', '.a', '.lib',
-    # Media
-    '.mp3', '.wav', '.ogg', '.mp4', '.mov', '.avi',
-    # Databases
-    '.db', '.sqlite', '.sqlite3',
-    # Other
-    '.jar', '.bin', '.dat',
-}
-# Extensions for files that should always be treated as text, even if large or containing null bytes.
-TEXT_EXTENSIONS = {
-    '.c', '.h', '.cpp', '.hpp', '.cs', '.java', '.py', '.js', '.ts', '.html', '.css', '.json', '.xml', '.md', '.txt',
-    # Add other source code or text-based formats here
-}
-# --- End Configuration ---
+from . import repository
+from .attributes import append_rules, local_lfs_paths
+from .scan import scan
+
+MIB = 1024 * 1024
+try:
+    VERSION = version("git-lfs-advisor-cli")
+except PackageNotFoundError:
+    VERSION = "0.2.0"  # Running directly from an uninstalled source checkout.
 
 
-SIZE_LIMIT_BYTES = SIZE_LIMIT_MB * 1024 * 1024
+def extensions(value: str) -> list[str]:
+    result = []
+    for item in value.split(","):
+        ext = item.strip().lower().removeprefix(".")
+        if not ext or any(c in ext for c in "./\\*?[]"):
+            raise argparse.ArgumentTypeError(f"expected a file extension, got {item!r}")
+        result.append("." + ext)
+    return result
 
 
-def is_binary_file(filepath, chunk_size=1024):
-    """
-    Heuristically determines if a file is binary by checking for null bytes
-    in the first chunk of the file.
-    """
+def arguments(argv):
+    parser = argparse.ArgumentParser(
+        prog="git-lfs-advisor",
+        description="Recommend Git LFS rules for large or binary files.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        default=Path("."),
+        help="directory to scan (default: .)",
+    )
+    parser.add_argument(
+        "-t",
+        "--threshold",
+        type=float,
+        default=25.0,
+        metavar="MB",
+        help="report files larger than this many MiB (default: 25)",
+    )
+    for option, description in (
+        ("include", "treat as binary"),
+        ("exclude", "skip even if large"),
+    ):
+        parser.add_argument(
+            f"--{option}-ext",
+            action="extend",
+            type=extensions,
+            metavar=".ext",
+            default=[],
+            help=f"{description} (repeat or separate with commas)",
+        )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="also inspect large blobs across all Git refs",
+    )
+    parser.add_argument("--json", action="store_true", help="emit a JSON report")
+    parser.add_argument(
+        "--apply", action="store_true", help="append new rules to path/.gitattributes"
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="exit 1 for uncovered working-tree candidates",
+    )
+    parser.add_argument(
+        "--no-git", action="store_true", help="walk the filesystem without invoking Git"
+    )
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.threshold * MIB) or args.threshold < 0:
+        parser.error("--threshold must be a finite non-negative number")
+    if args.history and args.no_git:
+        parser.error("--history requires Git and cannot be used with --no-git")
+    return args
+
+
+def report(args):
+    root = args.path.resolve(strict=True)
+    if not root.is_dir():
+        raise OSError(f"Not a directory: {root}")
+    top = None if args.no_git else repository.worktree(root)
+    if args.history and top is None:
+        raise OSError("--history requires a Git working tree")
+    if top:
+        repository.check_control_files(root, top)
+    limit = int(args.threshold * MIB)
+    scanned, files = scan(
+        root, top, limit, set(args.include_ext), set(args.exclude_ext)
+    )
+    lookup = repository.lfs_paths if top else local_lfs_paths
+    paths = [item["path"] for item in files]
+    tracked = lookup(root, paths)
+    new = []
+    for item in files:
+        item["tracked"] = item["path"] in tracked
+        if not item["tracked"]:
+            new.append(item["pattern"])
+    patterns = sorted(set(new))
+    commands = [
+        shlex.join(["git", "lfs", "track", "--", pattern]) for pattern in patterns
+    ]
+    blobs, branch = repository.history(top, limit) if args.history else ([], None)
+    if blobs and branch:
+        commands.append(
+            shlex.join(
+                [
+                    "git",
+                    "lfs",
+                    "migrate",
+                    "import",
+                    f"--above={limit}",
+                    f"--include-ref=refs/heads/{branch}",
+                ]
+            )
+        )
+
+    applied = 0
+    if args.apply and patterns:
+        applied = append_rules(root, patterns)
+        missing = set(paths) - lookup(root, paths)
+        if missing:
+            raise OSError(
+                f"Rules still overridden after --apply for {sorted(missing)!r}. Check nested attributes."
+            )
+    return {
+        "summary": {
+            "mode": "git" if top else "filesystem",
+            "threshold_mb": args.threshold,
+            "scanned": scanned,
+            "new_files": len(new),
+            "already_tracked": len(tracked),
+            "applied": applied,
+            "history_blobs": len(blobs),
+            "branch": branch,
+        },
+        "new_patterns": patterns,
+        "already_tracked": sorted(tracked),
+        "files": files,
+        "history_blobs": blobs,
+        "commands": commands,
+    }
+
+
+def display(data, args):
+    summary = data["summary"]
+    print(f"Scanned {summary['scanned']} files ({summary['mode']}).")
+    print(f"Already tracked by LFS: {summary['already_tracked']}")
+    print(f"New recommendations: {len(data['new_patterns'])}")
+    for item in data["files"]:
+        if not item["tracked"]:
+            print(f"  {item['path']!r} ({item['size']} bytes, {item['reason']})")
+    if args.apply:
+        print(f"Rules added to .gitattributes: {summary['applied']}")
+    else:
+        for command in data["commands"][: len(data["new_patterns"])]:
+            print(command)
+    if args.history:
+        print(f"Large history blobs (all refs): {len(data['history_blobs'])}")
+        for blob in data["history_blobs"]:
+            print(f"  {blob['oid']} {blob['size']} bytes {blob['path']!r}")
+        if data["history_blobs"] and summary["branch"]:
+            print("Warning: this example rewrites the current branch. Back up first.")
+            print(data["commands"][-1])
+
+
+def main(argv=None) -> int:
+    args = arguments(argv)
+    if sys.stdout.errors == "strict" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     try:
-        with open(filepath, 'rb') as f:
-            return b'\0' in f.read(chunk_size)
-    except IOError:
-        return False  # Could not read, assume not binary for safety.
-
-
-def get_submodule_paths():
-    """Parses .gitmodules and returns a set of submodule paths."""
-    submodules = set()
-    gitmodules_path = '.gitmodules'
-    if not os.path.exists(gitmodules_path):
-        return submodules
-
-    print("Found .gitmodules, parsing for submodule paths...")
-    config = configparser.ConfigParser()
-    try:
-        config.read(gitmodules_path)
-        for section in config.sections():
-            if config.has_option(section, 'path'):
-                path_str = config.get(section, 'path')
-                # Normalize path for the current OS (e.g., using '\' on Windows)
-                normalized_path = str(pathlib.Path(path_str))
-                submodules.add(normalized_path)
-    except configparser.Error as e:
-        print(f"Warning: Could not parse .gitmodules file: {e}", file=sys.stderr)
-
-    if submodules:
-        print("The following submodule paths will be ignored:")
-        for path in sorted(list(submodules)):
-            print(f"  - {path}")
-    return submodules
-
-
-def scan_repo_files(submodule_paths):
-    """Walks the repo, yielding file paths to be analyzed."""
-    for root, dirs, files in os.walk('.', topdown=True):
-        if '.git' in dirs:
-            dirs.remove('.git')
-
-        for d in dirs[:]:
-            dir_path = str(pathlib.Path(root) / d)
-            if dir_path in submodule_paths:
-                print(f"Ignoring submodule directory: '{dir_path}'")
-                dirs.remove(d)
-
-        for filename in files:
-            yield os.path.join(root, filename)
-
-
-def analyze_file(file_path):
-    """Analyzes a single file and returns an LFS pattern if it matches criteria."""
-    try:
-        _, ext = os.path.splitext(file_path)
-        # Explicitly ignore files that are designated as text files.
-        if ext.lower() in TEXT_EXTENSIONS:
-            return None
-
-        normalized_path = str(pathlib.Path(file_path).as_posix())
-        file_size = os.path.getsize(file_path)
-        is_large = file_size > SIZE_LIMIT_BYTES
-        is_bin = False
-
-        if not is_large:
-            _, ext = os.path.splitext(file_path)
-            if ext.lower() in BINARY_EXTENSIONS:
-                is_bin = True
-            else:
-                is_bin = is_binary_file(file_path)
-
-        if is_large or is_bin:
-            if is_large:
-                size_in_mb = file_size / (1024 * 1024)
-                print(f"Found large file: '{normalized_path}' (Size: {size_in_mb:.2f}MB)")
-            else:
-                print(f"Found binary file: '{normalized_path}' (Reason: Binary content)")
-
-            if '.' in os.path.basename(file_path):
-                _, ext = os.path.splitext(file_path)
-                return f"*{ext.lower()}"
-            else:
-                return normalized_path
-
-    except FileNotFoundError:
-        print(f"Warning: Could not access '{file_path}'. Skipping.", file=sys.stderr)
-
-    return None
-
-
-def print_lfs_suggestions(lfs_patterns):
-    """Prints the suggested LFS commands based on found patterns."""
-    if not lfs_patterns:
-        print(f"No files found exceeding {SIZE_LIMIT_MB}MB or detected as binary.")
-        return
-
-    print("\n--- Suggested git lfs track commands (for .gitattributes) ---")
-    print("# Run these commands to update your .gitattributes file.")
-    sorted_patterns = sorted(list(lfs_patterns))
-    for pattern in sorted_patterns:
-        print(f'git lfs track "{pattern}"')
-
-    print("\n--- Suggested git lfs migrate command (for rewriting history) ---")
-    include_arg = ",".join(sorted_patterns)
-    print("\n# WARNING: The following commands rewrite the history of your repository.")
-    print("# It is STRONGLY RECOMMENDED to run this on a fresh clone or to backup your repository first.")
-    print("\n# --- Option 1: Migrate ONLY the CURRENT branch (most common) ---")
-    print(f'git lfs migrate import --include="{include_arg}"')
-    print("\n# --- Option 2: Migrate a SPECIFIC branch (e.g., 'main') ---")
-    print(f'# git lfs migrate import --include="{include_arg}" main')
-    print("\n# --- Option 3: Migrate ALL local and remote branches ---")
-    print(f'# git lfs migrate import --include="{include_arg}" --everything')
-
-
-def main():
-    """Finds large or binary files and generates .gitattributes LFS rules."""
-    print(f"Scanning for files larger than {SIZE_LIMIT_MB}MB or binary files...")
-    submodule_paths = get_submodule_paths()
-    print("----------------------------------------")
-
-    lfs_patterns = set()
-    for file_path in scan_repo_files(submodule_paths):
-        pattern = analyze_file(file_path)
-        if pattern:
-            lfs_patterns.add(pattern)
-
-    print("----------------------------------------")
-    print("Scan complete.")
-    print_lfs_suggestions(lfs_patterns)
-
-
-if __name__ == "__main__":
-    main()
+        data = report(args)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"git-lfs-advisor: error: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        display(data, args)
+    return int(args.check and not args.apply and bool(data["new_patterns"]))
