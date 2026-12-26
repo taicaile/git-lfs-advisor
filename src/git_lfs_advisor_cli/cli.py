@@ -198,16 +198,19 @@ def display(data, args):
 
 
 def main(argv=None) -> int:
+    # Even surrogateescape can fail on Unicode paths in a Windows pipe.
+    # Configure both streams before argparse can emit a diagnostic.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     args = arguments(argv)
-    if sys.stdout.errors == "strict" and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="backslashreplace")
     try:
         data = report(args)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"git-lfs-advisor: error: {error}", file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps(data, indent=2))
+        print(json.dumps(data, indent=2, ensure_ascii=True))
     else:
         display(data, args)
     return int(args.check and bool(data["new_patterns"]))

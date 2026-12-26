@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import shlex
@@ -74,6 +75,39 @@ def test_apply_and_check_are_mutually_exclusive(repo, flags):
     assert b"not allowed" in proc.stderr
     assert not proc.stdout
     assert not (repo / ".gitattributes").exists()
+
+
+def test_cp1252_worktree_history_and_json(repo, monkeypatch):
+    name = "图.png"
+    (repo / name).write_bytes(b"png")
+    git(repo, "add", "--", name)
+    git(repo, "commit", "-qm", "image")
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252:surrogateescape")
+    args = ("--history", "-t", "0", "--check")
+    text = run(repo, *args, status=1).stdout
+    assert text.count(rb"\u56fe.png") == 2
+    raw = run(repo, *args, "--json", status=1).stdout
+    assert raw.isascii()
+    result = json.loads(raw)
+    assert result["files"][0]["path"] == result["history_blobs"][0]["path"] == name
+
+
+@pytest.mark.parametrize("errors", ["strict", "surrogateescape"])
+def test_cp1252_stderr_before_and_after_parsing(tmp_path, monkeypatch, errors):
+    path = tmp_path / "图.png"
+    path.write_bytes(b"png")
+    buffer = io.BytesIO()
+    stderr = io.TextIOWrapper(
+        buffer, encoding="cp1252", errors=errors, write_through=True
+    )
+    monkeypatch.setattr(sys, "stderr", stderr)
+    with pytest.raises(SystemExit) as exc:
+        main(["--include-ext", "图?"])
+    assert exc.value.code == 2
+    assert rb"\u56fe?" in buffer.getvalue()
+    stderr.reconfigure(errors=errors)
+    assert main([str(path)]) == 2
+    assert rb"\u56fe.png" in buffer.getvalue()
 
 
 def test_git_ignore_check_and_json(repo):
